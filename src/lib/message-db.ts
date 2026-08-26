@@ -18,9 +18,14 @@
 // (conv_id NULL) so they never leak into group history. Ordering is by the
 // time-sortable message `id` (see store.newId).
 //
-// KNOWN LIMIT: the SAHPool VFS takes exclusive OPFS access handles, so the DB is
-// effectively single-tab. A second tab won't be able to open it (its worker
-// init rejects and this module degrades to empty results in that tab).
+// MULTI-TAB: the SAHPool VFS takes EXCLUSIVE OPFS access handles, so only one
+// worker in the origin can hold the pool at a time. The worker therefore leases
+// it rather than owning it — a cross-tab Web Lock around each burst of work,
+// handing the OPFS handles back when idle — so a duplicated tab works instead of
+// failing to open the DB and showing an empty conversation. The cost is that a
+// call can WAIT for a sibling tab's burst (deliberately unbounded, like every
+// other cross-tab section here; see lib/tab-lock.ts), so callers should keep
+// assuming these are slow. See public/sqlite-wasm/db-worker.mjs.
 
 "use client";
 

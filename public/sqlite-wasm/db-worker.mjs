@@ -7,34 +7,147 @@
 import sqlite3InitModule from "./index.mjs";
 
 const DB_FILE = "/chat-messages.sqlite3";
-let dbPromise = null;
-let poolUtil = null; // kept so we can exportFile() a real .sqlite3 for inspection
 
-function openDb() {
-  if (dbPromise) return dbPromise;
-  dbPromise = (async () => {
-    const sqlite3 = await sqlite3InitModule();
-    const pool = await sqlite3.installOpfsSAHPoolVfs({ name: "opfs-chat" });
-    poolUtil = pool;
-    const db = new pool.OpfsSAHPoolDb(DB_FILE);
-    // Fresh installs get the current schema (group_id) directly; on an existing
-    // install this is a no-op (the table already exists, possibly with the old
-    // channel_id column) and migrate() brings it up to date.
-    db.exec(`
-      CREATE TABLE IF NOT EXISTS messages (
-        id         TEXT PRIMARY KEY,
-        group_id   TEXT NOT NULL,
-        conv_id    TEXT,
-        parent_id  TEXT,
-        data       TEXT NOT NULL
-      );
-      CREATE INDEX IF NOT EXISTS idx_conv    ON messages(conv_id, id);
-      CREATE INDEX IF NOT EXISTS idx_parent  ON messages(parent_id, id);
-    `);
-    migrate(db);
+// --- the cross-tab lease -----------------------------------------------------
+//
+// The SAHPool VFS holds EXCLUSIVE OPFS access handles, so only one worker in the
+// origin can have the pool open at a time. Owning it forever is what made a
+// duplicated tab useless: its `installOpfsSAHPoolVfs` threw
+// NoModificationAllowedError ("Access Handles cannot be created if there is
+// another open Access Handle") and every read after that degraded to empty, so
+// the conversation simply showed no messages.
+//
+// SQLite 3.53 can give the handles back (`pauseVfs`), so a tab no longer owns the
+// pool — it LEASES it: take a cross-tab Web Lock, unpause the pool and open the
+// DB, run whatever work has arrived, then close the DB, pause the pool and drop
+// the lock once it has been idle for a moment. Both tabs work; whichever is
+// active holds the DB and the other waits its turn.
+//
+// The lease covers a BURST rather than a statement, because taking it costs a
+// lock round trip plus reopening every access handle — per-statement hand-off
+// would make loading a conversation pathological. IDLE_MS is that trade written
+// down: how long a tab keeps the DB after its last op, and therefore how long a
+// sibling waits to get it.
+//
+// Two things here are load-bearing rather than tidiness:
+//   * `pauseVfs()` throws SQLITE_MISUSE while any file is open, so the DB must be
+//     closed FIRST.
+//   * a lease that fails must still drop the lock, or a sibling tab waits forever
+//     on a tab that owns nothing.
+const LOCK_NAME = "opfs-chat-db";
+const IDLE_MS = 500;
+
+let sqlite3 = null;
+let poolUtil = null; // kept so we can exportFile() a real .sqlite3 for inspection
+let db = null; // open only while the lease is held
+let migrated = false; // schema work is per worker, not per lease
+let releaseLock = null;
+let idleTimer = null;
+
+/** Take the cross-tab lock, resolving with the function that gives it back. */
+function takeLock() {
+  const locks = self.navigator?.locks;
+  // Pre-Web-Locks worker (Safari < 15.4): behave as this file always did — the
+  // first tab takes the handles and keeps them, and a second tab fails to
+  // install rather than waiting for a hand-off that can't be coordinated.
+  if (!locks) return Promise.resolve(() => {});
+  return new Promise((granted, fail) => {
+    // The callback's promise is the hold: the lock is ours until we resolve it,
+    // which is what lets a lease outlive the request that took it. Waiting is
+    // deliberately unbounded — the alternative is failing a write, and a tab that
+    // closes or crashes drops its locks automatically, so the queue always drains.
+    locks
+      .request(LOCK_NAME, () => new Promise((release) => granted(release)))
+      .catch(fail);
+  });
+}
+
+/** Ensure the DB is open under a held lock, extending the lease if it already is. */
+async function lease() {
+  if (idleTimer) {
+    clearTimeout(idleTimer);
+    idleTimer = null;
+  }
+  if (db) return db;
+  releaseLock = await takeLock();
+  try {
+    sqlite3 ??= await sqlite3InitModule();
+    if (!poolUtil) {
+      poolUtil = await sqlite3.installOpfsSAHPoolVfs({ name: "opfs-chat" });
+    } else if (poolUtil.isPaused()) {
+      await poolUtil.unpauseVfs();
+    }
+    db = new poolUtil.OpfsSAHPoolDb(DB_FILE);
+    if (!migrated) {
+      // Fresh installs get the current schema (group_id) directly; on an existing
+      // install this is a no-op (the table already exists, possibly with the old
+      // channel_id column) and migrate() brings it up to date.
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS messages (
+          id         TEXT PRIMARY KEY,
+          group_id   TEXT NOT NULL,
+          conv_id    TEXT,
+          parent_id  TEXT,
+          data       TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_conv    ON messages(conv_id, id);
+        CREATE INDEX IF NOT EXISTS idx_parent  ON messages(parent_id, id);
+      `);
+      migrate(db);
+      migrated = true;
+    }
     return db;
-  })();
-  return dbPromise;
+  } catch (err) {
+    endLease();
+    throw err;
+  }
+}
+
+/** Close the DB, hand the OPFS handles back, and release the lock. */
+function endLease() {
+  if (idleTimer) {
+    clearTimeout(idleTimer);
+    idleTimer = null;
+  }
+  try {
+    db?.close();
+  } catch {
+    // A DB we can't close cleanly still must not keep the lock.
+  }
+  db = null;
+  try {
+    if (poolUtil && !poolUtil.isPaused()) poolUtil.pauseVfs();
+  } catch {
+    // Same: pausing is what lets a sibling in, but failing to pause must not
+    // strand the lock — the sibling's own install will report the real problem.
+  }
+  const release = releaseLock;
+  releaseLock = null;
+  release?.();
+}
+
+/** Give up the lease once nothing has used it for IDLE_MS. */
+function scheduleEndOfLease() {
+  if (!db) return; // never leased, or already given back
+  if (idleTimer) clearTimeout(idleTimer);
+  idleTimer = setTimeout(endLease, IDLE_MS);
+}
+
+/**
+ * One op at a time, in arrival order.
+ *
+ * Not a performance choice: ops used to run concurrently against a DB that was
+ * open forever, and now a lease can end between them. Serializing is what keeps
+ * an op from landing on a closed DB while a sibling holds the pool.
+ */
+let chain = Promise.resolve();
+function serialized(fn) {
+  const next = chain.then(fn, fn);
+  chain = next.then(
+    () => undefined,
+    () => undefined,
+  );
+  return next;
 }
 
 // (Re)create the FTS5 index and its sync triggers. Idempotent (IF NOT EXISTS),
@@ -121,22 +234,27 @@ function migrate(db) {
   });
 }
 
-self.onmessage = async (e) => {
+self.onmessage = (e) => {
   const { id, op, sql, bind, items } = e.data;
-  try {
-    const db = await openDb();
-    let result = null;
-    if (op === "all") result = db.selectObjects(sql, bind);
-    else if (op === "one") result = db.selectObject(sql, bind) ?? null;
-    else if (op === "run") db.exec({ sql, bind });
-    else if (op === "runBatch")
-      db.transaction(() => {
-        for (const it of items) db.exec({ sql: it.sql, bind: it.bind });
-      });
-    else if (op === "export") result = await poolUtil.exportFile(DB_FILE); // real .sqlite3 bytes
-    else throw new Error("unknown op: " + op);
-    self.postMessage({ id, ok: true, result });
-  } catch (err) {
-    self.postMessage({ id, ok: false, error: String((err && err.message) || err) });
-  }
+  void serialized(async () => {
+    try {
+      const database = await lease();
+      let result = null;
+      if (op === "all") result = database.selectObjects(sql, bind);
+      else if (op === "one") result = database.selectObject(sql, bind) ?? null;
+      else if (op === "run") database.exec({ sql, bind });
+      else if (op === "runBatch")
+        database.transaction(() => {
+          for (const it of items) database.exec({ sql: it.sql, bind: it.bind });
+        });
+      // Reads the pool's own file, so it needs the lease as much as any query.
+      else if (op === "export") result = await poolUtil.exportFile(DB_FILE);
+      else throw new Error("unknown op: " + op);
+      self.postMessage({ id, ok: true, result });
+    } catch (err) {
+      self.postMessage({ id, ok: false, error: String((err && err.message) || err) });
+    } finally {
+      scheduleEndOfLease();
+    }
+  });
 };
