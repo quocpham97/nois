@@ -85,6 +85,12 @@ export function useCallMedia({
   const setLocalStream = useCallback((stream: MediaStream | null) => {
     localStreamRef.current = stream;
     callState().setLocalStream(stream);
+    // `camOn` means "we are sending video", so it is a fact about the stream and
+    // is derived here rather than assumed from the call's mode. A voice call
+    // starts with it false and can earn it later; a video call starts with it
+    // true. Callers that strip the camera afterwards (a server-side downgrade)
+    // re-derive it by adopting the same stream again.
+    callState().setCamOn((stream?.getVideoTracks().length ?? 0) > 0);
   }, []);
 
   const sendSignal = useCallback(
@@ -96,6 +102,18 @@ export function useCallMedia({
       });
     },
     [socket],
+  );
+
+  /** The same blob to every device in the call. There is no room-wide relay by
+   *  design — the server addresses signaling per device and holds no per-call
+   *  state — so "tell everyone" is a loop, and each new joiner is told again. */
+  const broadcastSignal = useCallback(
+    (callId: string, msg: SignalMsg) => {
+      const c = callState().call;
+      if (c?.callId !== callId) return;
+      for (const p of c.participants) sendSignal(p.deviceId, callId, msg);
+    },
+    [sendSignal],
   );
 
   /**
@@ -241,6 +259,11 @@ export function useCallMedia({
           user: resolveUser(peer.userId),
           stream: null,
           connected: false,
+          // Assume they're sending what the call carries, then let their own
+          // `media-state` correct it. Guessing beats a blank: it keeps a video
+          // call's tiles from flashing avatars for a round trip.
+          camOn: c.video,
+          micOn: true,
         },
       ];
       return {
@@ -275,7 +298,17 @@ export function useCallMedia({
       setLocalStream,
       openTransport,
       addParticipant,
+      sendSignal,
+      broadcastSignal,
     }),
-    [clearRingTimer, teardown, setLocalStream, openTransport, addParticipant],
+    [
+      clearRingTimer,
+      teardown,
+      setLocalStream,
+      openTransport,
+      addParticipant,
+      sendSignal,
+      broadcastSignal,
+    ],
   );
 }

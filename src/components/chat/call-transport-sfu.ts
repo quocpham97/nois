@@ -108,6 +108,9 @@ export function createSfuTransport({
   let pubSession: string | null = null;
   let subSession: string | null = null;
   let localTrackNames: string[] = [];
+  /** The publisher's `cam` sender, so a camera turned on mid-call is a track
+   *  swap rather than a republish. Null until `setup` has run. */
+  let pubVideoSender: RTCRtpSender | null = null;
 
   /** Resolves once publishing is done, so `addPeer` can be called at any time
    *  and simply wait rather than racing the session setup. */
@@ -188,15 +191,40 @@ export function createSfuTransport({
     pubPc = pub;
     watch(pub);
     // sendonly: this connection never carries anyone else's media.
-    const senders = localStream.getTracks().map((track) => {
-      const transceiver = pub.addTransceiver(track, { direction: "sendonly" });
-      if (frameCrypto) {
-        if (track.kind === "video") preferVp8(transceiver);
-        // Attached before the offer, so no frame can ever leave unsealed.
-        frameCrypto.protectSender(transceiver.sender, track.kind);
-      }
-      return { track, transceiver };
-    });
+    //
+    // `cam` is published whether or not a camera exists yet, for the same reason
+    // the mesh negotiates a video transceiver it may not use: it makes turning
+    // one on mid-call a track swap instead of a republish, and subscribers pull
+    // both names once at join and never have to be told again. Frames simply
+    // start flowing when there is something to send.
+    //
+    // The one thing to watch when the SFU flag is turned on: whether Cloudflare
+    // Realtime accepts a `location: "local"` track whose sender has no track
+    // behind it yet. `scripts/group-call-harness.mts` is where that gets
+    // answered — see docs/calls-production.md.
+    const published = [
+      ...localStream.getAudioTracks().map((track) => ({
+        kind: "audio",
+        trackName: "mic",
+        transceiver: pub.addTransceiver(track, { direction: "sendonly" }),
+      })),
+      {
+        kind: "video",
+        trackName: "cam",
+        transceiver: pub.addTransceiver(localStream.getVideoTracks()[0] ?? "video", {
+          direction: "sendonly",
+        }),
+      },
+    ];
+    pubVideoSender = published[published.length - 1].transceiver.sender;
+    for (const { kind, transceiver } of published) {
+      if (!frameCrypto) continue;
+      if (kind === "video") preferVp8(transceiver);
+      // Attached before the offer, so no frame can ever leave unsealed — and
+      // attached to the `cam` sender up front, so a camera switched on later is
+      // sealed by construction rather than by remembering to do it then.
+      frameCrypto.protectSender(transceiver.sender, kind);
+    }
     const offer = await pub.createOffer();
     await pub.setLocalDescription(offer);
     if (closed) return;
@@ -206,10 +234,10 @@ export function createSfuTransport({
 
     // mids only exist after setLocalDescription, which is why publishing can't
     // be folded into the constructor.
-    const tracks = senders.map(({ track, transceiver }) => ({
+    const tracks = published.map(({ trackName, transceiver }) => ({
       location: "local" as const,
       mid: transceiver.mid,
-      trackName: track.kind === "video" ? "cam" : "mic",
+      trackName,
     }));
     localTrackNames = tracks.map((t) => t.trackName);
 
@@ -327,6 +355,18 @@ export function createSfuTransport({
       await pull(deviceId);
     },
 
+    async setVideoTrack(track) {
+      // A camera can be switched on before publishing has finished — the panel
+      // is on screen from `connecting`, not from `active`.
+      if (ready) await ready;
+      if (closed || !pubVideoSender) return;
+      // No `tracks/new`, no renegotiation: the SFU is already forwarding `cam`
+      // to everyone who pulled it, and only what feeds it changes.
+      await pubVideoSender.replaceTrack(track).catch((err) => {
+        console.warn("[call] camera track swap failed", err);
+      });
+    },
+
     removePeer(deviceId) {
       const state = peers.get(deviceId);
       if (!state) return;
@@ -361,6 +401,7 @@ export function createSfuTransport({
       subPc?.close();
       pubPc = null;
       subPc = null;
+      pubVideoSender = null;
       peers.clear();
       midToDevice.clear();
     },

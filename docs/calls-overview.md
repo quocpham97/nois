@@ -53,8 +53,12 @@ incoming ───────────────────────�
 ```
 
 `outgoing` is derived from `starterId === us`, so a starter who migrates devices
-keeps ownership of the thread record. Mic/camera toggles flip `track.enabled`, so
-tracks are fixed at setup and **no renegotiation ever happens** on the mesh.
+keeps ownership of the thread record. **No renegotiation ever happens** on the
+mesh: *transceivers* are fixed at setup — including a video one in a voice call,
+with nothing behind it — so muting flips `track.enabled` and a camera turned on
+mid-call is a `replaceTrack` under a sender that was already negotiated. Video is
+therefore per PERSON, not per call (`CallParticipant.camOn`, announced as a
+`media-state` signal); see [calls.md](./calls.md#cameras-mid-call).
 
 Outcomes recorded: `answered` (media connected), `declined` (declined, capture
 failed, or busy), `unanswered` (rang out, cancelled, or accepted-but-never-
@@ -167,7 +171,8 @@ symmetric NATs fail outright.
 ```bash
 npx tsx --env-file=.env.local scripts/call-harness.mts          # server rules (~48 checks)
 npx tsx --env-file=.env.local scripts/call-event-harness.mts    # 1:1 in 2 browsers (16)
-npx tsx --env-file=.env.local scripts/group-call-harness.mts    # 3-way mesh in 3 browsers (19)
+npx tsx --env-file=.env.local scripts/group-call-harness.mts    # 3-way mesh in 3 browsers (23)
+npx tsx --env-file=.env.local scripts/cam-upgrade-harness.mts   # camera on mid-voice-call (17)
 npx tsx scripts/frame-crypto-harness.mts                        # frame format, no browser (22)
 npx tsx --env-file=.env.local scripts/turn-check.mts             # relay actually carries media
 ```
@@ -201,7 +206,10 @@ Ordered by how likely they are to bite.
    and would carry video, but the header shows no camera button and the phone's
    tooltip says the group is too big to ring. Mobile (`conversation-screen.tsx`)
    offers both unconditionally and is closer to correct. Server-side behaviour is
-   right; only the hints lie.
+   right; only the hints lie. Since 2026-08-25 the hint is also **routable
+   around**: a camera can be turned on inside a voice call whenever the people in
+   it fit under the video cap, which is presence-shaped and so lands closer to
+   the server's rule than the header does.
 2. **The SFU path works but is not production-ready.** It carries real
    frame-encrypted media as of 2026-08-19 (`group-call-harness.mts` passes on
    it, two distinct media sources per participant), and the three bugs that

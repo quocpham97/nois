@@ -62,6 +62,7 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
       endCall: session.endCall,
       toggleMic: session.toggleMic,
       toggleCam: session.toggleCam,
+      requestCam: session.requestCam,
     }),
     [session],
   );

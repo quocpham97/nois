@@ -20,7 +20,12 @@ export type CallActionsValue = {
   /** Leave (active) or cancel/hang up (still ringing). */
   endCall: () => void;
   toggleMic: () => void;
-  toggleCam: () => void;
+  /** Camera on or off — including in a call that started as voice, where
+   *  turning it on acquires the camera mid-call. */
+  toggleCam: () => Promise<void>;
+  /** Ask whoever has their camera off to turn it on. An ask only: it shows them
+   *  a prompt, and they answer it. Rate-limited. */
+  requestCam: () => void;
 };
 
 const CallActionsContext = createContext<CallActionsValue | null>(null);

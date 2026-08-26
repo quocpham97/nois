@@ -20,7 +20,7 @@ rules that differ, and the current gaps — see [calls-overview.md](./calls-over
 | Thread record | `src/components/chat/message.tsx` (`CallEventRow`), `src/lib/chat-data.ts` (`CallEvent`) |
 | Server relay | `server.ts`, the `call:*` handlers |
 | Wire types | `src/lib/socket-events.ts` (`Call*Payload` / `Call*Relay`) |
-| Tests | `scripts/call-harness.mts` (server rules), `scripts/call-event-harness.mts` (1:1 in two browsers), `scripts/group-call-harness.mts` (3-way mesh in three browsers) |
+| Tests | `scripts/call-harness.mts` (server rules), `scripts/call-event-harness.mts` (1:1 in two browsers), `scripts/group-call-harness.mts` (3-way mesh in three browsers), `scripts/cam-upgrade-harness.mts` (a camera turned on during a voice call) |
 
 ## Limits
 
@@ -48,8 +48,10 @@ incoming ───────────────────────�
 `CallInfo.outgoing` is derived from `starterId === us` rather than from who
 clicked, so a starter who migrates devices keeps ownership of the thread record.
 
-Ringing lasts `RING_TIMEOUT_MS` (45s). Mic/camera toggles flip `track.enabled`,
-so every peer's tracks are fixed at setup and **no renegotiation ever happens**.
+Ringing lasts `RING_TIMEOUT_MS` (45s). **No renegotiation ever happens** — every
+peer's *transceivers* are fixed at setup, muting flips `track.enabled`, and a
+camera switched on mid-call swaps a track under a sender that was negotiated
+before there was a camera to put in it (see [Cameras mid-call](#cameras-mid-call)).
 Handlers read live state through `callRef`/`handlersRef` so the socket listeners
 (registered once per socket) never close over stale state.
 
@@ -57,8 +59,8 @@ Handlers read live state through `callRef`/`handlersRef` so the socket listeners
 
 Media sits behind `CallTransport` (`call-transport.ts`), so the engine above it
 — phases, roster, ring timeouts, device migration, the thread record — doesn't
-know how media travels. The interface is five calls: `start`, `addPeer`,
-`removePeer`, `handleSignal`, `close`.
+know how media travels. The interface is six calls: `start`, `addPeer`,
+`removePeer`, `handleSignal`, `setVideoTrack`, `close`.
 
 The one implementation is `createMeshTransport`: one `RTCPeerConnection` per
 remote **device**, keyed by deviceId. Exactly one side of each pair offers:
@@ -119,6 +121,66 @@ offer to every device that person has online, which is unsound in a mesh: a
 sibling device is also ringing, knows the `callId`, and would act on an offer
 meant for its peer. Clients announce their device id on connect
 (`device:announce` → a `device:<id>` room).
+
+### Cameras mid-call
+
+A voice call can become a video call, one person at a time — and one person can
+be asked to join in. Both ride `call:signal`, so **the server gained nothing**
+for either: no new events, no per-call state, still a dumb relay.
+
+**Turning your own camera on.** A voice call holds no camera track at all, so
+this acquires one mid-call (`getCamera()` — video only, because re-requesting
+audio would hand us a second microphone track and an echo) and hands it to the
+transport. What it does *not* do is renegotiate. Both transports negotiate a
+video transceiver **up front, whether or not there is a camera behind it** — the
+mesh in `ensure`, the SFU by publishing a `cam` track name — so switching a
+camera on is `sender.replaceTrack()`, which needs no SDP exchange.
+
+That is worth the spare m-line per leg. The mesh's glare rule (*incumbents offer,
+joiners answer*) only ever covers setup; mid-call offers can come from either
+end, and nothing in that rule arbitrates them. Pre-negotiating deletes the
+problem instead of solving it. `sendrecv` on both sides is load-bearing for the
+same reason: an answerer cannot add m-lines, so a `sendonly` pair would leave one
+side's transceiver unassociated and wanting an offer of its own.
+
+Off means off — the track is stopped and detached, not merely disabled, so the
+camera light actually goes out. Turning it back on re-acquires.
+
+**Per-person media state.** Because a call can now be mixed — one person on
+camera, the rest not — `CallInfo.video` no longer decides what gets drawn. Each
+`CallParticipant` carries `camOn`/`micOn`, announced as a `media-state` signal
+whenever it changes and again to every joiner as they arrive. That fan-out *is*
+the mechanism: nothing replays it, so everyone tells everyone. This is not
+inferable from the media — a video transceiver exists in a voice call, so a peer's
+stream carries a video track long before and after there is a camera behind it —
+and it is what fixed the older bug where a peer who turned their camera off in a
+video call kept showing a frozen frame. A muted peer now shows it too.
+
+One consequence: **every remote video element is muted and audio always rides a
+per-peer `<audio>` sink.** Hanging sound off the video element only worked while
+video was all-or-nothing per call; the moment a camera can go off under you, the
+element unmounts and takes the audio with it.
+
+**Asking someone else.** `cam-request` puts a prompt on their screen and does
+nothing else — a camera is never turned on remotely, and the answer is a tap.
+It's rate-limited at the source (`CAM_REQUEST_COOLDOWN_MS`, 20s) because the
+difference between asking and nagging is how often you can do it, and the prompt
+expires on its own (`CAM_REQUEST_TTL_MS`, 30s) since an unanswered ask is an
+answer. It renders as a banner *inside the call panel*, not a toast: toasts
+render into the app window, and a popped-out call lives in another one, so a
+prompt that needs an answer has to appear where the person is looking.
+
+**The cap is advisory here, deliberately.** Video is capped at
+`CALL_MAX_VIDEO` (4) and the server enforces capacity at *join*, off the callId —
+which cannot change mid-call. So `camAllowed()` stops the people already in a
+call from taking it past the cap (and the control is hidden above it, the way the
+conversation header hides the video-call button), but a later joiner can still
+push a camera-on voice call over. Making it authoritative would mean moving
+video-ness out of the callId into per-call server state, which is the one thing
+this design has none of. A DM has no cap question at all.
+
+A camera turned on mid-call does **not** change what the call was: the thread
+record still reads *Voice call*, since `recordCall` reads `CallInfo.video`.
 
 ### The call surface
 
@@ -315,8 +377,14 @@ npx tsx --env-file=.env.local scripts/call-harness.mts
 npx tsx --env-file=.env.local scripts/call-event-harness.mts [--headed] [--shots]
 
 # a real 3-way mesh in three browsers: decline → join from the banner → late
-# joiner fully meshed, media flowing on every leg, one thread row (19 checks)
+# joiner fully meshed, media flowing on every leg, one camera on reaching every
+# other leg, one thread row (23 checks)
 npx tsx --env-file=.env.local scripts/group-call-harness.mts [--headed] [--shots]
+
+# a camera turned ON during a VOICE call, in two browsers: the video m-line is
+# there before the camera is, real VP8 flows down it with no renegotiation, the
+# far side switches to video and back, and "ask for camera" only asks (17 checks)
+npx tsx --env-file=.env.local scripts/cam-upgrade-harness.mts [--headed] [--shots]
 ```
 
 The browser harnesses launch Chromium with
@@ -357,3 +425,17 @@ page init script, so nothing in the app has to expose them for testing.
   with real history is a straightforward follow-up.
 - **The join bar has no design.** The comp has no state for an ongoing call, so
   `OngoingCallBar` is modelled on the pinned bar and should get a design pass.
+- **Answering before your device id is announced makes a silently dead call**
+  (found 2026-08-26). `call:joined` carries the joiner's `deviceId` off
+  `socket.data`, which `device:announce` sets on connect. Answer a ring before
+  that lands and the server relays an **empty** deviceId, which `onJoined` drops
+  on the floor — so no incumbent offers, no `RTCPeerConnection` is ever
+  constructed, and both sides sit in a call that looks like it is connecting and
+  never will. No toast, no failure, nothing in the roster. Reproduced repeatedly
+  in the browser harnesses on a loaded machine, which is why
+  `cam-upgrade-harness.mts` and `call-event-harness.mts` now wait for the
+  *published* device instead of sleeping at it; `group-call-harness.mts` still
+  uses a fixed wait and is the one that flakes. Two candidate fixes: refuse a
+  `call:join` from a socket with no announced device (server-side, and it makes
+  the failure loud), or don't offer Accept until the device identity is ready
+  (client-side, and it makes the failure impossible).

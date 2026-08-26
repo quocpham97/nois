@@ -98,6 +98,35 @@ async function waitForRows(page: Page, n: number, ms = 15000): Promise<void> {
     .catch(() => {});
 }
 
+/** How many E2EE devices this user has PUBLISHED. */
+async function deviceCount(uid: string): Promise<number> {
+  const r = await getPool().query<{ n: number }>(
+    `SELECT count(*)::int AS n FROM device_key WHERE user_id = $1`,
+    [uid],
+  );
+  return r.rows[0]?.n ?? 0;
+}
+
+/**
+ * Wait until a freshly opened browser has published its E2EE device.
+ *
+ * A fixed sleep here fails SILENTLY rather than slowly, which is why it's worth
+ * the query: answer a call before this device's id has been announced and the
+ * server relays `call:joined` with an EMPTY deviceId, the incumbent's `onJoined`
+ * drops it, nobody offers, and no RTCPeerConnection is ever built — a dead call
+ * that looks exactly like a connecting one.
+ *
+ * Falls through after `ms` rather than failing: a device that was already
+ * published never moves the count, and proceeding is then correct.
+ */
+async function waitForDevice(uid: string, before: number, ms = 45000): Promise<void> {
+  const deadline = Date.now() + ms;
+  while (Date.now() < deadline) {
+    if ((await deviceCount(uid)) > before) return;
+    await sleep(750);
+  }
+}
+
 async function main() {
   // Establish the DM (call:invite validates DM membership server-side).
   const seed = await connect(CALLER);
@@ -151,10 +180,18 @@ async function main() {
     return page;
   };
 
+  const [devCaller, devCallee] = [
+    await deviceCount(CALLER),
+    await deviceCount(CALLEE),
+  ];
   const callerPage = await openAs(CALLER);
   const calleePage = await openAs(CALLEE);
-  // Let both sides publish/fetch key bundles before the first sealed send.
-  await sleep(3000);
+  // Wait for both sides to publish their device rather than sleeping at it — see
+  // waitForDevice for why a fixed sleep here fails silently rather than slowly.
+  await Promise.all([
+    waitForDevice(CALLER, devCaller),
+    waitForDevice(CALLEE, devCallee),
+  ]);
 
   // --- 1. answered call --------------------------------------------------------
   await click(callerPage, '[title="Start a voice call"]');
@@ -241,7 +278,9 @@ async function main() {
   // Bob and Alice go on a call; Carol rings Alice mid-call. Alice's client turns
   // it down without ringing, so Carol must be told so live AND end up with a
   // declined row — not the "No answer" of a call that rang out.
+  const devInterloper = await deviceCount(INTERLOPER);
   const interloperPage = await openAs(INTERLOPER, busyDmId);
+  await waitForDevice(INTERLOPER, devInterloper);
   await sleep(2500); // key bundles for the Carol↔Alice DM
 
   await click(callerPage, '[title="Start a voice call"]');

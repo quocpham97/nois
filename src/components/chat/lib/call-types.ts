@@ -16,9 +16,17 @@ export type CallParticipant = {
   user: User;
   stream: MediaStream | null;
   connected: boolean;
+  /** Whether they are SENDING video / audio right now, as they last told us
+   *  (a `media-state` signal). NOT inferable from the stream: a video
+   *  transceiver is negotiated even in a voice call, so their stream carries a
+   *  video track long before — and after — there is a camera behind it. Seeded
+   *  from what the call carries, then corrected by their first announce. */
+  camOn: boolean;
+  micOn: boolean;
 };
 
 export type CallInfo = {
+
   callId: string;
   /** The conversation this call belongs to (symmetric for DMs, so both sides
    *  address the same room). */
@@ -58,6 +66,25 @@ export type OngoingCall = {
 /** How long an unanswered call rings before it's treated as missed. */
 export const RING_TIMEOUT_MS = 45_000;
 
+/** Most people a call may carry video for. Mirrors `CALL_MAX_VIDEO` in
+ *  server.ts, where it is the enforced ceiling; here it gates turning a camera
+ *  ON mid-call, so a voice call can't quietly grow into a video call past the
+ *  cap and degrade people already talking.
+ *
+ *  Advisory, and deliberately so. The server enforces capacity at JOIN off the
+ *  callId, which cannot change mid-call — so this stops the people IN a call
+ *  from exceeding the cap, but a later joiner can still push a camera-on voice
+ *  call over it. Making it authoritative would mean moving video-ness out of
+ *  the callId and into per-call server state, which is exactly the thing the
+ *  call design has none of (see docs/calls.md). */
+export const CALL_MAX_VIDEO = 4;
+
+/** How long an unanswered "turn your camera on?" ask stays on screen. */
+export const CAM_REQUEST_TTL_MS = 30_000;
+/** How soon the same person may ask again. An ask is a nudge on someone else's
+ *  camera, so it is rate-limited at the source rather than only ignorable. */
+export const CAM_REQUEST_COOLDOWN_MS = 20_000;
+
 /** Route media through the SFU instead of a peer mesh. OFF by default and
  *  deliberately build-time, because this is not a user-facing setting: until
  *  phase D (per-frame E2EE) the SFU can see media, so turning this on trades
@@ -89,8 +116,22 @@ export const SFU_REFUSAL_RETRIES = 10;
 /** How long to wait for a reconnect before placing an SFU request anyway. */
 export const SFU_SOCKET_WAIT_MS = 5_000;
 
+const VIDEO_CONSTRAINTS = { width: { ideal: 1280 }, height: { ideal: 720 } };
+
 export const getMedia = (video: boolean): Promise<MediaStream> =>
   navigator.mediaDevices.getUserMedia({
     audio: { echoCancellation: true, noiseSuppression: true },
-    video: video ? { width: { ideal: 1280 }, height: { ideal: 720 } } : false,
+    video: video ? VIDEO_CONSTRAINTS : false,
   });
+
+/** The camera alone, for turning it on mid-call. Video ONLY: re-requesting
+ *  audio would hand us a second microphone track to add to a stream that
+ *  already has one, which is an echo, not a camera. */
+export const getCamera = (): Promise<MediaStream> =>
+  navigator.mediaDevices.getUserMedia({ video: VIDEO_CONSTRAINTS });
+
+/** May we turn a camera on in this call right now? See CALL_MAX_VIDEO for why
+ *  this is a client-side gate rather than a server-enforced one. */
+export const camAllowed = (c: CallInfo): boolean =>
+  c.participants.length + 1 <= CALL_MAX_VIDEO;
+

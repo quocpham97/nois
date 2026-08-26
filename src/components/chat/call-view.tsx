@@ -17,6 +17,7 @@
 import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import {
+  Camera,
   Mic,
   MicOff,
   Minimize2,
@@ -30,7 +31,12 @@ import {
 import { type User } from "@/lib/chat-data";
 import { useCallStore } from "@/stores/call-store";
 import { useCallActions } from "./call-actions";
-import type { CallInfo, CallParticipant } from "./lib/call-types";
+import {
+  CAM_REQUEST_TTL_MS,
+  type CallInfo,
+  type CallParticipant,
+  camAllowed,
+} from "./lib/call-types";
 import { useCallPopout } from "./call-window";
 
 /** Attach a MediaStream to a <video>. `mirror` for the self-view. */
@@ -62,7 +68,10 @@ function StreamVideo({
   );
 }
 
-/** Hidden sink so voice-call audio plays without a video element. */
+/** Hidden sink carrying one peer's audio. Every peer gets one, in every call:
+ *  video elements are for pixels only (all muted), because a call can now be
+ *  mixed — one person on camera, the rest not — and hanging the sound off a
+ *  video element means it disappears the moment that camera goes off. */
 function StreamAudio({ stream }: { stream: MediaStream | null }) {
   const ref = useRef<HTMLAudioElement>(null);
   useEffect(() => {
@@ -402,17 +411,22 @@ function CallDock({ call }: { call: CallInfo }) {
 }
 
 /**
- * One remote participant. In a video call their stream fills the tile (and
- * carries their audio); otherwise it's their avatar over the call backdrop, with
- * a hidden audio sink alongside.
+ * One remote participant: their video when they're sending it, their avatar when
+ * they aren't. Sound never comes from here — every video element is muted and
+ * the audio rides a sink mounted once per peer at the panel level.
+ *
+ * `showVideo` is the caller's answer to "are they sending video right now",
+ * which is a fact about THEM (`camOn`, announced over `media-state`) and not
+ * about the call: a video transceiver is negotiated even in a voice call, so the
+ * presence of a video track in their stream says nothing at all.
  */
 function ParticipantTile({
   p,
-  video,
+  showVideo,
   size,
 }: {
   p: CallParticipant;
-  video: boolean;
+  showVideo: boolean;
   /** Avatar diameter — the sole tile in a call gets a bigger one than a grid. */
   size: number;
 }) {
@@ -423,17 +437,93 @@ function ParticipantTile({
       className="relative flex min-h-0 min-w-0 items-center justify-center overflow-hidden rounded-[18px]"
       style={{ background: "rgba(255,255,255,0.06)", aspectRatio: "4 / 3" }}
     >
-      {video && p.stream && p.connected ? (
-        // Not muted: in a video call the remote audio rides these elements.
-        <StreamVideo stream={p.stream} className="absolute inset-0 size-full object-cover" />
+      {showVideo ? (
+        <StreamVideo
+          stream={p.stream}
+          muted
+          className="absolute inset-0 size-full object-cover"
+        />
       ) : (
         <PeerAvatar user={p.user} size={size} />
       )}
       <div className="absolute bottom-2.5 left-3 flex items-center gap-2 text-[13px] font-semibold text-white/85">
         {p.user.name.split(" ")[0]}
-        {!p.connected && (
+        {p.connected ? (
+          !p.micOn && (
+            <span title={`${p.user.name.split(" ")[0]} is muted`}>
+              <MicOff size={14} className="text-white/70" />
+            </span>
+          )
+        ) : (
           <span className="text-[12px] font-normal text-white/55">connecting…</span>
         )}
+      </div>
+    </div>
+  );
+}
+
+/**
+ * "Would you turn your camera on?", from someone else in the call.
+ *
+ * A banner inside the panel rather than a toast, for a reason that isn't
+ * cosmetic: toasts render into the app window, and a popped-out call lives in
+ * another one (see call-window.tsx). A prompt that needs an answer must appear
+ * where the person is looking, and the panel is the thing that portals.
+ *
+ * It expires on its own. An unanswered ask is an answer, and one that sat there
+ * for the rest of the call would just be pressure.
+ */
+function CamRequestBanner({ call }: { call: CallInfo }) {
+  const camRequest = useCallStore((s) => s.camRequest);
+  const setCamRequest = useCallStore((s) => s.setCamRequest);
+  const camOn = useCallStore((s) => s.camOn);
+  const { toggleCam } = useCallActions();
+  const mine = camRequest?.callId === call.callId ? camRequest : null;
+
+  useEffect(() => {
+    if (!mine) return;
+    const t = setTimeout(() => setCamRequest(null), CAM_REQUEST_TTL_MS);
+    return () => clearTimeout(t);
+  }, [mine, setCamRequest]);
+
+  if (!mine || camOn) return null;
+  const asker = call.participants.find((p) => p.userId === mine.fromUserId);
+  const name = (asker?.user.name ?? call.title).split(" ")[0];
+
+  return (
+    <div
+      data-cam-request={mine.fromUserId}
+      className="absolute inset-x-0 top-[70px] z-[3] flex justify-center px-6"
+    >
+      <div
+        className="flex items-center gap-3.5 text-white"
+        style={{
+          padding: "11px 12px 11px 18px",
+          borderRadius: 22,
+          background: "rgba(30,31,34,0.94)",
+          backdropFilter: "blur(18px)",
+          border: "1px solid rgba(255,255,255,0.10)",
+          boxShadow: "0 18px 44px rgba(0,0,0,0.45)",
+          animation: "fadeUp .22s ease-out",
+        }}
+      >
+        <span className="text-[14.5px]">
+          <span className="font-semibold">{name}</span> asked you to turn your
+          camera on
+        </span>
+        <button
+          onClick={() => setCamRequest(null)}
+          className="rounded-full px-3.5 py-[7px] text-[13.5px] font-semibold text-white/70 transition-colors hover:bg-white/[0.12] hover:text-white"
+        >
+          Not now
+        </button>
+        <button
+          onClick={() => void toggleCam()}
+          className="rounded-full px-4 py-[7px] text-[13.5px] font-semibold text-white transition-[filter] hover:brightness-110"
+          style={{ background: "#31A24C" }}
+        >
+          Turn on
+        </button>
       </div>
     </div>
   );
@@ -463,16 +553,26 @@ function CallPanel({
   const localStream = useCallStore((s) => s.localStream);
   const micOn = useCallStore((s) => s.micOn);
   const camOn = useCallStore((s) => s.camOn);
-  const { endCall, toggleMic, toggleCam } = useCallActions();
+  const { endCall, toggleMic, toggleCam, requestCam } = useCallActions();
   // Placing a call rings from the dock, so by the time the panel is on screen
   // somebody has answered — what's left is waiting for their media.
   const ringing = call.phase === "connecting";
   const peers = call.participants;
   const connected = peers.filter((p) => p.connected);
-  const isVideo = call.video;
+  // Video is per PERSON, not per call. A voice call somebody turned their camera
+  // on in is a real state, and so is a video call with every camera off, so
+  // `call.video` no longer decides what gets drawn — it survives only as what
+  // the call is CAPPED at (see `camAllowed`) and what the thread record says.
+  const seeing = (p: CallParticipant) => p.camOn && !!p.stream && p.connected;
   // Somebody's video actually on screen — that's when the backdrop lifts and the
   // avatar layout gives way to the stream.
-  const live = isVideo && connected.length > 0;
+  const live = connected.some(seeing);
+  // Our own face is worth a window whenever the call is a visual one at all,
+  // including when we're the one with the camera off: the placeholder is what
+  // says so, and the control that fixes it is directly below.
+  const showSelf = call.video || camOn || live;
+  // Asking is only offered when there's somebody to ask and room to say yes.
+  const askable = camAllowed(call) && connected.some((p) => !p.camOn);
 
   const status = ringing ? "Connecting…" : null;
 
@@ -483,7 +583,9 @@ function CallPanel({
   const header = (
     <div className="absolute inset-x-0 top-0 z-[2] flex items-center gap-2.5 px-[26px] py-[22px] text-white">
       <div className="text-[15px] font-semibold opacity-[0.92]">
-        {isVideo ? "Video call" : "Voice call"}
+        {/* What you're in right now, not what it was placed as: a voice call
+            somebody switched a camera on in IS a video call. */}
+        {live || camOn ? "Video call" : "Voice call"}
       </div>
       {call.kind === "group" && connected.length > 0 && (
         <span className="rounded-xl bg-white/[0.16] px-2.5 py-[3px] text-[12.5px] font-semibold">
@@ -505,7 +607,7 @@ function CallPanel({
     </div>
   );
 
-  const selfPip = isVideo && (
+  const selfPip = showSelf && (
     <div
       className="absolute right-6 top-6 z-[2] flex items-center justify-center overflow-hidden rounded-[18px]"
       style={{
@@ -560,12 +662,17 @@ function CallPanel({
           }}
         >
           {peers.map((p) => (
-            <ParticipantTile key={p.deviceId} p={p} video={isVideo} size={72} />
+            <ParticipantTile
+              key={p.deviceId}
+              p={p}
+              showVideo={seeing(p)}
+              size={72}
+            />
           ))}
         </div>
       </div>
     );
-  } else if (live && peers[0]) {
+  } else if (peers[0] && seeing(peers[0])) {
     body = (
       <div
         className="absolute inset-0"
@@ -574,6 +681,7 @@ function CallPanel({
       >
         <StreamVideo
           stream={peers[0].stream}
+          muted
           className="absolute inset-0 size-full object-cover"
         />
         <div className="absolute inset-x-0 bottom-[124px] flex flex-col items-center gap-1">
@@ -628,7 +736,10 @@ function CallPanel({
           <div className="text-[15px] tabular-nums text-white/70">
             {status ?? (call.startedAt ? <CallTimer startedAt={call.startedAt} /> : null)}
           </div>
-          {!status && !isVideo && <VoiceBars />}
+          {/* Nobody's video on screen — the equalizer is what keeps silence
+              looking live, in a video call with the cameras off as much as in a
+              voice one. */}
+          {!status && !live && <VoiceBars />}
         </div>
       </div>
     );
@@ -640,13 +751,16 @@ function CallPanel({
       style={{ background: bg }}
     >
       {header}
+      <CamRequestBanner call={call} />
       {selfPip}
       {body}
-      {/* Voice calls have no video element to carry the audio, so each peer gets
-          one hidden sink — mounted here rather than inside the tiles so that
-          switching between the solo and grid layouts never restarts playback,
-          and so a peer can never end up with two sinks playing them twice. */}
-      {!isVideo && peers.map((p) => <StreamAudio key={p.deviceId} stream={p.stream} />)}
+      {/* One hidden sink per peer, in every call — see StreamAudio. Mounted here
+          rather than inside the tiles so that switching between the solo and grid
+          layouts never restarts playback, and so a peer can never end up with two
+          sinks playing them twice. */}
+      {peers.map((p) => (
+        <StreamAudio key={p.deviceId} stream={p.stream} />
+      ))}
       <div className="absolute inset-x-0 bottom-[38px] flex justify-center">
         <div className="flex items-center justify-center gap-3">
           <ControlButton
@@ -656,13 +770,29 @@ function CallPanel({
           >
             {micOn ? <Mic size={24} /> : <MicOff size={24} />}
           </ControlButton>
-          {isVideo && (
+          {/* Offered in a voice call too, which is the point — but hidden rather
+              than shown-and-refused once a call holds more people than video is
+              capped at, the same way the conversation header hides the
+              video-call button above the cap. */}
+          {(call.video || camOn || camAllowed(call)) && (
             <ControlButton
-              onClick={toggleCam}
+              onClick={() => void toggleCam()}
               title={camOn ? "Turn camera off" : "Turn camera on"}
               active={camOn}
             >
               {camOn ? <Video size={24} /> : <VideoOff size={24} />}
+            </ControlButton>
+          )}
+          {askable && (
+            <ControlButton
+              onClick={requestCam}
+              title={
+                connected.length > 1
+                  ? "Ask the others to turn their camera on"
+                  : "Ask them to turn their camera on"
+              }
+            >
+              <Camera size={23} />
             </ControlButton>
           )}
           <ControlButton onClick={endCall} title="End call" danger>

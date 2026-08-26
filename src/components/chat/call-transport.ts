@@ -22,11 +22,22 @@
  *  `sfu-hello` is how the SFU transport tells a peer which Realtime session and
  *  track names to pull. It rides the existing per-device signal relay rather
  *  than adding roster events, so the server needs no new knowledge of who is
- *  publishing what — it stays a dumb relay under both transports. */
+ *  publishing what — it stays a dumb relay under both transports.
+ *
+ *  `media-state` and `cam-request` ride the same relay for the same reason, and
+ *  they are the only two the TRANSPORTS ignore — they're engine-level facts
+ *  about people, not negotiation, so use-call-events handles them before
+ *  dispatching here. Keeping them on this channel is what makes camera state
+ *  work without the server holding any per-call state to replay to latecomers:
+ *  everyone announces to everyone, and again to each new joiner. */
 export type SignalMsg =
   | { type: "offer" | "answer"; sdp?: string }
   | { type: "ice"; candidate: RTCIceCandidateInit }
-  | { type: "sfu-hello"; sessionId: string; tracks: string[] };
+  | { type: "sfu-hello"; sessionId: string; tracks: string[] }
+  /** What we are sending right now — drives the other side's tiles. */
+  | { type: "media-state"; camOn: boolean; micOn: boolean }
+  /** "Would you turn your camera on?" Never turns one on by itself. */
+  | { type: "cam-request" };
 
 /** What a transport tells the engine above it. All are dropped after `close`. */
 export type TransportEvents = {
@@ -55,6 +66,16 @@ export type CallTransport = {
     fromUserId: string,
     msg: SignalMsg,
   ) => Promise<void>;
+  /** Attach (or detach, with null) the camera track everyone receives.
+   *
+   *  This is how a camera turned on mid-call reaches people WITHOUT
+   *  renegotiating: the video transceiver is negotiated up front on both
+   *  transports, whether or not there was a camera behind it at the time, so
+   *  only the track it carries changes. `replaceTrack` on an already-negotiated
+   *  sender needs no SDP exchange, which is what keeps the mesh's glare rule
+   *  ("incumbents offer, joiners answer") sufficient — it only ever covers
+   *  setup, and mid-call offers from both ends would have needed a tie-break. */
+  setVideoTrack: (track: MediaStreamTrack | null) => Promise<void>;
   /** Tear down every leg. The transport is single-use after this. */
   close: () => void;
 };
@@ -65,6 +86,9 @@ type PeerState = {
   userId: string;
   /** Candidates that arrived before the remote description was set. */
   pendingIce: RTCIceCandidateInit[];
+  /** The one video transceiver's sender, negotiated in `ensure` even for a
+   *  voice call, so `setVideoTrack` never needs an offer. */
+  videoSender: RTCRtpSender;
 };
 
 /**
@@ -74,8 +98,13 @@ type PeerState = {
  * joiner, and the joiner only ever answers. Each pair therefore has exactly one
  * offerer and no tie-breaking is needed.
  *
- * Camera/mic toggles flip `track.enabled` upstream, so no renegotiation is ever
- * needed and every peer's tracks are fixed at setup.
+ * No renegotiation ever happens, and that is a property worth keeping rather
+ * than an accident: every peer's TRANSCEIVERS are fixed at setup — audio plus
+ * one video transceiver, negotiated even in a voice call where no camera exists
+ * yet — so muting flips `track.enabled` and turning a camera on mid-call
+ * swaps the track under an existing sender (`setVideoTrack`). The cost is one
+ * spare m-line per leg in a voice call; the alternative was mid-call offers from
+ * either end, which the glare rule above cannot arbitrate.
  */
 export function createMeshTransport({
   localStream,
@@ -100,9 +129,24 @@ export function createMeshTransport({
     const existing = peers.get(deviceId);
     if (existing) return existing;
     const pc = new RTCPeerConnection({ iceServers });
-    const state: PeerState = { pc, userId, pendingIce: [] };
+    for (const track of localStream.getAudioTracks()) pc.addTrack(track, localStream);
+    // One video transceiver, always, camera or not. `sendrecv` on both sides is
+    // load-bearing: an answerer cannot add m-lines, so a sendonly/sendonly pair
+    // would leave one side's transceiver unassociated and needing an offer of
+    // its own — the very renegotiation this exists to avoid. A peer added after
+    // the camera came on picks the track up here instead, since it is by then a
+    // track of `localStream`.
+    const videoTx = pc.addTransceiver(localStream.getVideoTracks()[0] ?? "video", {
+      direction: "sendrecv",
+      streams: [localStream],
+    });
+    const state: PeerState = {
+      pc,
+      userId,
+      pendingIce: [],
+      videoSender: videoTx.sender,
+    };
     peers.set(deviceId, state);
-    for (const track of localStream.getTracks()) pc.addTrack(track, localStream);
     pc.onicecandidate = (e) => {
       if (e.candidate) {
         events.sendSignal(deviceId, { type: "ice", candidate: e.candidate.toJSON() });
@@ -150,6 +194,19 @@ export function createMeshTransport({
 
     removePeer(deviceId) {
       release(deviceId);
+    },
+
+    async setVideoTrack(track) {
+      if (closed) return;
+      // Per leg, and tolerant per leg: one peer whose sender is in a bad state
+      // must not cost everyone else the camera.
+      await Promise.all(
+        [...peers.entries()].map(([deviceId, p]) =>
+          p.videoSender.replaceTrack(track).catch((err) => {
+            console.warn("[call] camera track swap failed", deviceId, err);
+          }),
+        ),
+      );
     },
 
     async handleSignal(fromDeviceId, fromUserId, msg) {

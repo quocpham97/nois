@@ -48,7 +48,7 @@ export function useCallEvents({
 }) {
   const { transportRef, ringTimerRef, clearRingTimer, teardown, addParticipant } =
     media;
-  const { recordCall, suppressRecord } = session;
+  const { recordCall, suppressRecord, announceMedia } = session;
 
   /** Someone joined a call we're already in → we offer to them. */
   const onJoined = useCallback(
@@ -62,10 +62,14 @@ export function useCallEvents({
       if (joinerDevice === deviceId) return; // our own echo
       clearRingTimer();
       addParticipant(callId, { userId: joinerId, deviceId: joinerDevice });
+      // Tell them what we're sending. Nothing replays this for latecomers, so
+      // every incumbent announcing to every joiner IS the mechanism — without
+      // it, someone who joins a call already carrying video sees avatars.
+      announceMedia(callId, joinerDevice);
       // We were already here, so we offer — the joiner only ever answers.
       await transportRef.current?.addPeer(joinerDevice, joinerId, true);
     },
-    [addParticipant, clearRingTimer, deviceId, transportRef],
+    [addParticipant, announceMedia, clearRingTimer, deviceId, transportRef],
   );
 
   const onLeft = useCallback(
@@ -105,6 +109,27 @@ export function useCallEvents({
       // contact; `sfu-hello` is the SFU's.
       if (msg.type === "offer" || msg.type === "sfu-hello") {
         addParticipant(callId, { userId: fromUserId, deviceId: fromDeviceId });
+      }
+      // The two the transports have no use for: facts about a PERSON, not about
+      // negotiation. Handled here and not passed down — and applied only to a
+      // participant we already know, so a straggler from a device that has left
+      // can't resurrect its tile.
+      if (msg.type === "media-state") {
+        callState().patchCall(callId, (cc) => ({
+          participants: cc.participants.map((p) =>
+            p.deviceId === fromDeviceId
+              ? { ...p, camOn: msg.camOn, micOn: msg.micOn }
+              : p,
+          ),
+        }));
+        return;
+      }
+      if (msg.type === "cam-request") {
+        // An ask, and only an ask: it puts a prompt on screen and the answer is
+        // a tap. Nothing here touches the camera.
+        if (callState().camOn || callState().camRequest) return;
+        callState().setCamRequest({ callId, fromUserId });
+        return;
       }
       await transportRef.current?.handleSignal(fromDeviceId, fromUserId, msg);
     },
@@ -215,8 +240,12 @@ export function useCallEvents({
         callState().patchCall(c.callId, (cc) => ({
           participants: cc.participants.filter((p) => here.has(p.deviceId)),
         }));
+        // Say again what we're sending. A rejoin re-announces us to the room, so
+        // everyone still there tells us their state from `call:joined` — this is
+        // the other half of that, in case a toggle happened while we were gone.
+        announceMedia(c.callId);
       });
-  }, [socket, recordCall, teardown, transportRef]);
+  }, [socket, announceMedia, recordCall, teardown, transportRef]);
 
   /** Another of our devices took (or refused) this ring — stop ringing here. */
   const onHandled = useCallback(

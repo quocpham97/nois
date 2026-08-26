@@ -445,6 +445,16 @@ session re-establishment, and the 6/4 caps — the reason to want an SFU at all 
 are still enforced as written. It also applies to **group calls only**: a DM has
 no MLS group to key frames from, so it stays on the mesh whatever the flag says.
 
+**One thing to verify when the flag next goes on** (added 2026-08-25, with
+cameras mid-call — see [calls.md](./calls.md#cameras-mid-call)): the publisher now
+registers a `cam` track *whether or not a camera exists yet*, so that switching
+one on mid-call is a `replaceTrack` rather than a republish, the way the mesh
+pre-negotiates its video transceiver. Whether Cloudflare Realtime accepts a
+`location: "local"` track whose sender has no track behind it is **unverified** —
+the mesh path is what shipped, and `group-call-harness.mts` on the SFU is where
+this gets an answer. If it refuses, the fallback is to publish `cam` only when a
+camera exists and pay for a republish when one appears.
+
 ```bash
 NEXT_PUBLIC_CALL_TRANSPORT=sfu   # client: route media through the SFU
 SFU_APP_ID=…                     # server only: Cloudflare Realtime SFU app

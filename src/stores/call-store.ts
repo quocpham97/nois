@@ -15,11 +15,20 @@
 import { create } from "zustand";
 import type { CallInfo, OngoingCall } from "@/components/chat/lib/call-types";
 
+/** Somebody in the call asking us to turn our camera on. Holds the callId so a
+ *  stale ask can't answer for a later call. */
+export type CamRequest = { callId: string; fromUserId: string };
+
 type CallData = {
   call: CallInfo | null;
   localStream: MediaStream | null;
   micOn: boolean;
+  /** Whether we are SENDING video — not whether the call is a video call. A
+   *  voice call whose camera got turned on is true here; a video call with the
+   *  camera off is false. Derived from the local stream by `setLocalStream`. */
   camOn: boolean;
+  /** An unanswered "would you turn your camera on?", or null. */
+  camRequest: CamRequest | null;
   /** Live calls we could join, by groupId. */
   ongoing: Record<string, OngoingCall>;
 };
@@ -34,6 +43,7 @@ type CallActions = {
   setLocalStream: (s: MediaStream | null) => void;
   setMicOn: (on: boolean) => void;
   setCamOn: (on: boolean) => void;
+  setCamRequest: (r: CamRequest | null) => void;
   addOngoing: (c: OngoingCall) => void;
   dropOngoing: (groupId: string, callId: string) => void;
   /** Back to "no call", leaving `ongoing` alone (those are other people's). */
@@ -46,7 +56,8 @@ export const useCallStore = create<CallState>((set, get) => ({
   call: null,
   localStream: null,
   micOn: true,
-  camOn: true,
+  camOn: false,
+  camRequest: null,
   ongoing: {},
 
   setCall: (call) => set({ call }),
@@ -60,6 +71,7 @@ export const useCallStore = create<CallState>((set, get) => ({
   setLocalStream: (localStream) => set({ localStream }),
   setMicOn: (micOn) => set({ micOn }),
   setCamOn: (camOn) => set({ camOn }),
+  setCamRequest: (camRequest) => set({ camRequest }),
 
   addOngoing: (c) =>
     set((s) => ({ ongoing: { ...s.ongoing, [c.groupId]: c } })),
@@ -72,7 +84,13 @@ export const useCallStore = create<CallState>((set, get) => ({
     }),
 
   resetCall: () =>
-    set({ call: null, localStream: null, micOn: true, camOn: true }),
+    set({
+      call: null,
+      localStream: null,
+      micOn: true,
+      camOn: false,
+      camRequest: null,
+    }),
 }));
 
 /** Read call state outside React (socket handlers, transport events, timers). */

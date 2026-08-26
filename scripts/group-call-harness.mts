@@ -207,6 +207,13 @@ async function main() {
   const pageA = await openAs(A);
   const pageB = await openAs(B);
   const pageC = await openAs(C);
+  // A fixed wait, with a known trap: if a browser answers before its E2EE device
+  // id has been announced, the server relays `call:joined` with an EMPTY
+  // deviceId, `onJoined` drops it, nobody offers, and the call is silently dead
+  // rather than merely slow. `waitForDevice` in cam-upgrade-harness.mts polls for
+  // the published device instead and is the better pattern — it just isn't a
+  // drop-in here, since with three browsers it runs long enough for the app's own
+  // dialogs to come up and swallow the first click.
   await sleep(4000); // key bundles + group state
 
   // --- 1. A starts, C accepts, B declines --------------------------------------
@@ -229,6 +236,13 @@ async function main() {
   }
   await click(pageC, "text=Accept");
   await click(pageB, "text=Decline");
+  // Caught here rather than read off the body later: it's a TOAST, so it has a
+  // few seconds of life, and the tile waits below can outlast it — which made
+  // this check a stopwatch on how fast the mesh happened to connect.
+  const declined = await pageA
+    .waitForSelector("text=/declined/i", { timeout: 10000 })
+    .then(() => true)
+    .catch(() => false);
   await waitForTiles(pageA, 1);
   await waitForTiles(pageC, 1);
 
@@ -242,11 +256,7 @@ async function main() {
     cTiles.length === 1 && cTiles[0].connected,
     `the joiner sees the starter (${cTiles.length} tiles)`,
   );
-  const declined = await pageA.textContent("body");
-  check(
-    /declined/i.test((declined ?? "").replace(/\s+/g, " ")),
-    "the starter is told live that someone declined",
-  );
+  check(declined, "the starter is told live that someone declined");
 
   // --- 2. B joins late, from the conversation's banner --------------------------
   await pageB.waitForSelector("text=Ongoing voice call", { timeout: 15000 }).catch(() => {});
@@ -292,6 +302,46 @@ async function main() {
     await pageA.screenshot({ path: "/tmp/group-call-a.png" });
     await pageB.screenshot({ path: "/tmp/group-call-b.png" });
   }
+
+  // --- 3b. one camera on, in a call that is still a voice call ------------------
+  // A group is where this has to fan out: ONE person turning a camera on has to
+  // reach every other leg, and the tiles are per person — so the two watching
+  // must show video for B and an avatar for each other. `scripts/cam-upgrade-
+  // harness.mts` covers the 1:1 leg and what actually flows down the wire.
+  // Tiles are keyed by DEVICE, so "B's tile" has to be looked up by who is in it.
+  const bDevice =
+    (await tiles(pageA)).find((t) => t.text.includes("ben"))?.deviceId ?? "";
+  check(!!bDevice, "the late joiner has a tile to watch");
+  const bVideoOn = (page: Page) =>
+    page.locator(`[data-participant="${bDevice}"] video`).count();
+  await click(pageB, '[title="Turn camera on"]');
+  await pageA
+    .waitForFunction(
+      (id) => !!document.querySelector(`[data-participant="${id}"] video`),
+      bDevice,
+      { timeout: 15000 },
+    )
+    .catch(() => {});
+  check(
+    (await bVideoOn(pageA)) === 1 && (await bVideoOn(pageC)) === 1,
+    "one camera on in a group reaches every other leg",
+  );
+  check(
+    (await pageA.locator("[data-participant] video").count()) === 1,
+    "and only that person's tile — the others stay avatars",
+  );
+  await click(pageB, '[title="Turn camera off"]');
+  await pageA
+    .waitForFunction(
+      (id) => !document.querySelector(`[data-participant="${id}"] video`),
+      bDevice,
+      { timeout: 15000 },
+    )
+    .catch(() => {});
+  check(
+    (await bVideoOn(pageA)) === 0 && (await bVideoOn(pageC)) === 0,
+    "and off again puts their avatar back everywhere",
+  );
 
   // --- 4. the starter leaves: one row, with the participant count ---------------
   await click(pageA, '[title="End call"]');
@@ -371,4 +421,11 @@ async function main() {
   process.exit(ok ? 0 : 1);
 }
 
-void main();
+main().catch((err) => {
+  // Whatever already ran is the useful half of a crash: a timeout in step 2 says
+  // nothing without the step-1 checks that led to it, and an unhandled rejection
+  // would otherwise discard every one of them.
+  if (results.length) console.log("\n" + results.join("\n"));
+  console.error(err);
+  process.exit(1);
+});
